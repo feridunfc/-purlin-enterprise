@@ -83,7 +83,7 @@ class ProfessionalReportGenerator:
         return self._plot_to_base64(fig)
 
     def _create_moment_diagram(self):
-        """Plots the Bending Moment Diagram for the Governing Case."""
+        """Plots the bending moment diagram with positive/negative separation."""
         meta = self.design_results.get("meta", {})
         gov_case = meta.get("governing_case", "")
 
@@ -91,22 +91,30 @@ class ProfessionalReportGenerator:
             return None
 
         data = self.analysis_results["detailed"][gov_case]["major"]
-        x = data["x"]
-        M = data["M"]
+        x = np.array(data.get("x", []), dtype=float)
+        M = np.array(data.get("M", []), dtype=float)
+        if x.size == 0 or M.size == 0:
+            return None
 
         fig, ax = plt.subplots(figsize=(8, 3))
-        ax.plot(x, M, color='#2563eb', linewidth=2)
-        ax.fill_between(x, 0, M, color='#2563eb', alpha=0.1)
+        ax.plot(x, M, color='#334155', linewidth=1.5)
+        ax.fill_between(x, 0, M, where=(M >= 0), interpolate=True,
+                        color='#2563eb', alpha=0.30, label='Positive moment (+)')
+        ax.fill_between(x, 0, M, where=(M < 0), interpolate=True,
+                        color='#ef4444', alpha=0.30, label='Negative moment (-)')
         ax.set_title(f"Bending Moment Diagram ($M_y$) - {gov_case}", fontsize=10)
         ax.set_xlabel("Span (m)")
         ax.set_ylabel("Moment (kNm)")
         ax.grid(True, linestyle=':', alpha=0.6)
-        ax.axhline(0, color='black', linewidth=0.5)
+        ax.axhline(0, color='black', linewidth=0.7)
 
-        # Annotate Max
-        max_m = max(map(abs, M))
-        ax.text(0.02, 0.9, f"Max: {max_m:.2f} kNm", transform=ax.transAxes,
-                fontsize=9, color='#b91c1c', fontweight='bold')
+        pos_max = float(np.max(M))
+        neg_min = float(np.min(M))
+        ax.text(0.02, 0.92, f"M+ max: {pos_max:.2f} kNm", transform=ax.transAxes,
+                fontsize=9, color='#1d4ed8', bbox=dict(facecolor='white', alpha=0.8, edgecolor='none'))
+        ax.text(0.02, 0.82, f"M- max: {neg_min:.2f} kNm", transform=ax.transAxes,
+                fontsize=9, color='#b91c1c', bbox=dict(facecolor='white', alpha=0.8, edgecolor='none'))
+        ax.legend(loc='upper right', fontsize=8)
 
         return self._plot_to_base64(fig)
 
@@ -318,37 +326,48 @@ class ProfessionalReportGenerator:
         # ... (Sınıfın diğer metodları yukarıda) ...
 
     def _create_stress_map(self):
-        """
-        Generates the Stress Distribution Map using purlin_stress backend.
-        Returns Base64 image string.
-        """
-        try:
-            # Import here to avoid circular dependency at module level
-            from purlin_stress import StressAnalyzer, SectionVisualizer
+        """Gelişmiş gerilme dağılımı haritası - kesit üzerinde renk kodlu."""
+        sec = self.input_data.get("section", {})
+        uls = self.design_results.get("uls", {})
 
-            sec = self.input_data.get("section", {})
-            uls = self.design_results.get("uls", {})
+        h = float(sec.get("h_mm", 200) or 200)
+        b = float(sec.get("b_mm", 100) or 100)
+        M_ed = float(uls.get("M_Ed", 0) or 0) * 1e6  # kNm -> Nmm
+        I_y = float(sec.get("Iy_mm4", 1e6) or 1e6)
 
-            # 1. Setup Analyzer
-            analyzer = StressAnalyzer(sec)
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8, 4))
 
-            # 2. Get Forces (ULS Max Moment)
-            M_maj = uls.get("M_Ed", 0.0)
-            M_min = 0.0  # Assuming major axis governing for visual simplicity
+        y = np.linspace(-h / 2, h / 2, 100)
+        sigma = (M_ed * y / I_y) / 1e6  # MPa
 
-            # 3. Calculate Stress
-            stress_res = analyzer.calculate_at_point(M_maj, M_min)
+        ax1.plot(sigma, y, 'b-', linewidth=2)
+        ax1.fill_betweenx(y, 0, sigma, where=(sigma >= 0), color='#2563eb', alpha=0.30, label='Tension (+)')
+        ax1.fill_betweenx(y, 0, sigma, where=(sigma <= 0), color='#ef4444', alpha=0.30, label='Compression (-)')
+        ax1.axvline(0, color='black', linewidth=1)
+        ax1.axhline(0, color='black', linewidth=1, linestyle=':')
+        ax1.set_xlabel('Stress σ (MPa)')
+        ax1.set_ylabel('Section height y (mm)')
+        ax1.set_title('Stress Distribution')
+        ax1.grid(True, alpha=0.3)
+        ax1.legend(fontsize=8)
 
-            # 4. Plot
-            fig, ax = plt.subplots(figsize=(4, 4))
-            SectionVisualizer.plot_stress_analysis(ax, sec, stress_res)
+        ax2.add_patch(Rectangle((-b / 2, -h / 2), b, h, facecolor='#e2e8f0', edgecolor='black'))
+        sigma_max = max(float(np.max(np.abs(sigma))), 1e-9)
+        for i, yi in enumerate(y):
+            if i % 8 == 0:
+                color = '#ef4444' if sigma[i] < 0 else '#2563eb'
+                width = abs(float(sigma[i])) / sigma_max * b * 0.8
+                ax2.add_patch(Rectangle((-width / 2, yi - h / 120), width, h / 60,
+                                        facecolor=color, alpha=0.55, edgecolor='none'))
 
-            return self._plot_to_base64(fig)
+        ax2.set_xlim(-b, b)
+        ax2.set_ylim(-h * 0.7, h * 0.7)
+        ax2.set_aspect('equal')
+        ax2.axis('off')
+        ax2.set_title('Stress on Section')
 
-        except Exception as e:
-            print(f"Stress Map Generation Failed: {e}")
-            # Return a placeholder or None if fails
-            return ""
+        plt.tight_layout()
+        return self._plot_to_base64(fig)
 
     def _generate_content(self):
         """

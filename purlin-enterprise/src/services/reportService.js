@@ -131,7 +131,7 @@ export const generateHTMLReport = (inputData, resultData, reportType = 'detailed
 export const generatePDFReport = async (inputData, resultData) => {
   const { jsPDF } = await import('jspdf');
   await import('jspdf-autotable');
-  const doc = new jsPDF();
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const M = 20;
   let y = M;
 
@@ -145,6 +145,36 @@ export const generatePDFReport = async (inputData, resultData) => {
   doc.text(new Date().toLocaleString(), 190, 20, { align: 'right' });
   y = 55;
   doc.setTextColor(0, 0, 0);
+
+  doc.setFontSize(16);
+  doc.setFont('helvetica', 'bold');
+  doc.text('Table of Contents', M, y);
+  doc.setDrawColor(200, 200, 200);
+  doc.line(M, y + 2, 190, y + 2);
+  y += 10;
+
+  [
+    '1. Input Parameters',
+    '   1.1 Geometry',
+    '   1.2 Section Properties',
+    '   1.3 Applied Loads',
+    '2. Analysis Results',
+    '   2.1 Internal Forces',
+    '   2.2 Serviceability',
+    '3. Design Checks',
+    '   3.1 ULS',
+    '   3.2 LTB',
+    '   3.3 SLS',
+    '4. Conclusion',
+  ].forEach((item) => {
+    doc.setFontSize(item.startsWith('   ') ? 10 : 12);
+    doc.setFont('helvetica', item.startsWith('   ') ? 'normal' : 'bold');
+    doc.text(item, item.startsWith('   ') ? M + 5 : M, y);
+    y += item.startsWith('   ') ? 6 : 8;
+  });
+
+  doc.addPage();
+  y = M;
 
   doc.setFontSize(13); doc.setFont('helvetica', 'bold');
   doc.text('1. Input Parameters', M, y); y += 8;
@@ -234,47 +264,93 @@ export const generatePDFReport = async (inputData, resultData) => {
 };
 
 export const generateLaTeXReport = (inputData, resultData) => {
+  const sec = inputData.section || {};
+  const geo = inputData.geometry || {};
+  const uls = resultData?.design?.uls || {};
+  const sls = resultData?.design?.sls || {};
+  const loads = inputData.loads || [];
+
+  const loadRows = loads.map((l) =>
+    `${l.type} & ${(l.value || 0).toFixed(2)} & ${((l.value || 0) * 1.5).toFixed(2)} & kN/m \\\\`
+  ).join('\n');
+
   const date = new Date().toISOString().split('T')[0];
-  const s = inputData.section || {};
+  const ltb = uls.ltb || {};
+  const ltbSection = ltb.Active ? `
+\\subsection{Lateral Torsional Buckling Check}
+\\begin{tabular}{lcc}\\toprule
+Parameter & Symbol & Value \\\\\\
+\\midrule
+Elastic Critical Moment & $M_{cr}$ & ${(ltb.M_cr_kNm || 0).toFixed(2)} kNm \\\\ 
+Relative Slenderness & $\\bar{\\lambda}_{LT}$ & ${(ltb.lambda_LT || 0).toFixed(3)} \\\\ 
+Reduction Factor & $\\chi_{LT}$ & ${(ltb.chi_LT || 0).toFixed(3)} \\\\ 
+Buckling Curve & - & ${ltb.curve || '-'} \\\\ 
+\\bottomrule
+\\end{tabular}
+` : `
+\\subsection{Lateral Torsional Buckling}
+LTB not active (section assumed fully restrained).
+`;
+
   return `\\documentclass[a4paper,11pt]{article}
-\\usepackage{booktabs,geometry,xcolor}
+\\usepackage[utf8]{inputenc}
+\\usepackage[T1]{fontenc}
+\\usepackage{booktabs,geometry,xcolor,amsmath,siunitx,tabularx,tikz}
+\\usepackage{hyperref}
+\\usetikzlibrary{arrows.meta,positioning}
 \\geometry{margin=2.5cm}
-\\title{Structural Analysis Report}
-\\author{Purlin Enterprise}
+\\setlength{\\parindent}{0pt}
+\\title{\\Huge\\textbf{Purlin Design Calculation Note}}
+\\author{Purlin Enterprise Suite}
 \\date{${date}}
 \\begin{document}
 \\maketitle
-\\section*{Project Summary}
-\\begin{itemize}
-  \\item Design Code: ${s.fy_mpa ? inputData.design_settings?.code || 'EC3' : 'EC3'}
-  \\item Section: ${s.name?.replace(/_/g,'\\_') || 'Custom'}
-  \\item Analysis Date: ${date}
-\\end{itemize}
-\\section{Geometry}
-\\begin{itemize}
-  \\item Span: ${inputData.geometry?.spans?.join(' + ')} m
-  \\item Spacing: ${inputData.geometry?.spacing} m
-  \\item Roof Angle: ${inputData.geometry?.roof_angle}°
-  \\item Supports: ${inputData.geometry?.supports?.join(' + ')}
-\\end{itemize}
-\\section{Loads}
-\\begin{tabular}{lrr}\\toprule
-Type & Linear (kN/m) & Area (kN/m²) \\\\\\midrule
-${(inputData.loads||[]).map(l => `${l.type.toUpperCase()} & ${l.value.toFixed(3)} & ${(l.value/(inputData.geometry?.spacing||1)).toFixed(3)} \\\\`).join('\n')}
+\\section{Design Inputs}
+\\subsection{Geometry}
+\\begin{tabularx}{\\textwidth}{lXr}
+\\toprule
+Parameter & Value & Unit \\\\
+\\midrule
+Span length(s) & ${(geo.spans || [0]).join(' + ')} & m \\\\
+Purlin spacing & ${geo.spacing || 0} & m \\\\
+Roof angle & ${geo.roof_angle || 0} & deg \\\\
+Support condition & ${(geo.supports || []).join(' $\\to$ ')} & - \\\\
+\\bottomrule
+\\end{tabularx}
+
+\\subsection{Section Properties --- ${sec.name || 'Custom'}}
+\\begin{tabular}{ll}\\toprule
+Property & Value \\\\
+\\midrule
+Height $h$ & \\SI{${sec.h_mm || 0}}{mm} \\\\
+Width $b$ & \\SI{${sec.b_mm || 0}}{mm} \\\\
+Flange thickness $t_f$ & \\SI{${sec.tf_mm || sec.t_mm || 0}}{mm} \\\\
+Web thickness $t_w$ & \\SI{${sec.tw_mm || sec.t_mm || 0}}{mm} \\\\
+Area $A$ & \\SI{${((sec.A_mm2 || 0) / 100).toFixed(2)}}{cm^2} \\\\
+Weight & \\SI{${(sec.G_kgpm || sec.weight_kg_m || 0).toFixed(2)}}{kg/m} \\\\
+\\bottomrule
+\\end{tabular}
+
+\\subsection{Applied Loads}
+\\begin{tabularx}{\\textwidth}{lXXX}\\toprule
+Load Type & Characteristic & Factored ($\\gamma=1.5$) & Unit \\\\
+\\midrule
+${loadRows || 'N/A & 0.00 & 0.00 & kN/m \\\\'}
+\\bottomrule\\end{tabularx}
+
+\\section{Structural Analysis Results}
+\\begin{tabular}{lccc}\\toprule
+Check & Value & Limit & Utilization \\\\
+\\midrule
+Bending moment $M_{Ed}$ & \\SI{${(uls.M_Ed || 0).toFixed(2)}}{kNm} & \\SI{${(uls.Mb_Rd_kNm || 0).toFixed(2)}}{kNm} & ${((uls.max_utilization || 0) * 100).toFixed(1)}\\% \\\\
+Deflection $\\delta_{max}$ & \\SI{${(sls.actual_deflection || 0).toFixed(2)}}{mm} & \\SI{${(sls.limit_deflection || 0).toFixed(2)}}{mm} & ${((sls.deflection_ratio || 0) * 100).toFixed(1)}\\% \\\\
 \\bottomrule\\end{tabular}
-${resultData?.summary ? `
-\\section{Results}
-\\begin{tabular}{lrrl}\\toprule
-Check & Value & Utilization & Status \\\\\\midrule
-${Object.entries(resultData.summary).filter(([,v])=>v&&typeof v==='object').map(([k,v])=>{
-  const st = v.status==='OK'?'\\textcolor{green}{PASS}':v.status==='FAIL'?'\\textcolor{red}{FAIL}':'\\textcolor{orange}{WARN}';
-  return `${k.replace(/_/g,' ')} & ${v.value?.toFixed(2)||'—'} & ${v.utilization?`${(v.utilization*100).toFixed(1)}\\%`:'—'} & ${st} \\\\`;
-}).join('\n')}
-\\bottomrule\\end{tabular}` : ''}
-\\section*{Raw Data}
-\\begin{verbatim}
-${JSON.stringify(inputData,null,2)}
-\\end{verbatim}
+
+${ltbSection}
+
+\\section{Conclusion}
+\\textbf{${(uls.max_utilization || 0) <= 1 ? 'PASS: SECTION IS ADEQUATE' : 'FAIL: SECTION IS INADEQUATE'}}\\\\
+Maximum utilization: ${((uls.max_utilization || 0) * 100).toFixed(1)}\\%
 \\end{document}`;
 };
 

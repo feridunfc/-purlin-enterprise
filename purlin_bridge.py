@@ -29,6 +29,7 @@ class BridgeOutput:
 class DataBridge:
     """The Gatekeeper."""
 
+
     @staticmethod
     def process(raw_input: Any) -> BridgeOutput:
         """
@@ -151,10 +152,27 @@ class DataBridge:
                 if isinstance(lc, dict):
                     name = lc.get("name") or f"LC_{i+1}"
                     # FEM motorunun (PurlinCore) beklediği anahtarlar
+                    lc_type = str(lc.get("type", "ULS")).lower()
+                    val = lc.get("value", None)
+
+                    # Gravity / Wind fallback logic:
+                    # - If frontend sends {name,type,value}, use value as gravity unless it's a wind-like type
+                    # - If wind-like, use value as q_wind
+                    is_wind = lc_type in ("wind", "w", "uplift", "pressure", "suction")
+
+                    qg = lc.get("q_gravity_kn_m") or lc.get("G_kn_m")
+                    qw = lc.get("q_wind_kn_m") or lc.get("W_kn_m")
+
+                    if qg is None and not is_wind and val is not None:
+                        qg = val
+
+                    if qw is None and is_wind and val is not None:
+                        qw = val
+
                     processed_loads[name] = {
                         "name": name,
-                        "q_gravity_kn_m": abs(float(lc.get("q_gravity_kn_m") or lc.get("G_kn_m") or 0.0)),
-                        "q_wind_kn_m": abs(float(lc.get("q_wind_kn_m") or lc.get("W_kn_m") or 0.0)),
+                        "q_gravity_kn_m": abs(float(qg or 0.0)),
+                        "q_wind_kn_m": abs(float(qw or 0.0)),
                         "type": lc.get("type", "ULS")
                     }
 

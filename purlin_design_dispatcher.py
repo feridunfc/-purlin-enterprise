@@ -1,333 +1,221 @@
 """
 FILE: purlin_design_dispatcher.py
-MODULE: Purlin Enterprise Suite - Design Dispatcher
-PURPOSE: Single Point of Truth for Design Routing (EC3 / AISC / FEM)
-STATUS: ENTERPRISE PRODUCTION READY (v1.1 Hardened)
-CHANGES:
-  - FIXED: EC3 fallback logic (Safety Check before assuming Hot-Rolled).
-  - FIXED: AISC Stability Guard (J/Cw mandatory for unbraced checks).
-  - FIXED: AISC Report Mapping (Nominal vs Design clarity).
-  - ADDED: DesignCode enum safety guard.
+MODULE: Design Engine Adapter
+PURPOSE: Adapts FEM + Bridge outputs to Unified Structural Design Engine
+STATUS: FINAL FIXED (L_cr Patch Applied)
 """
 
-from __future__ import annotations
-from dataclasses import dataclass
-from enum import Enum
-from typing import Dict, Any, Tuple, Optional
+from typing import Dict, Any, Tuple
 
-# ============================================================================
-# ENUMS / TYPES
-# ============================================================================
-class DesignCode(str, Enum):
-    EC3 = "EC3"
-    LRFD = "LRFD"  # AISC 360-16 LRFD
-    ASD = "ASD"    # AISC 360-16 ASD
+from structural_design_engine import (
+    DesignEngineFactory,
+    StructuralDesigner,
+    SectionProperties,
+    DesignInput,
+    DesignStandard,
+    SectionShape,
+    MaterialGrade
+)
 
-class SectionType(str, Enum):
-    COLD_FORMED = "COLD_FORMED"
-    HOT_ROLLED = "HOT_ROLLED"
 
-@dataclass(frozen=True)
-class DesignContext:
-    design_code: DesignCode
-    section_type: SectionType
-    options: Dict[str, Any]
-
-@dataclass(frozen=True)
-class DesignResult:
-    uls: Dict[str, Any]
-    sls: Dict[str, Any]
-    meta: Dict[str, Any]
-
-# ============================================================================
-# DISPATCHER
-# ============================================================================
+# =============================================================================
+# DESIGN DISPATCHER
+# =============================================================================
 class DesignDispatcher:
     """
-    Routes analysis summary results to correct design engine.
+    Adapter layer between:
+      - FEM Core (purlin_core)
+      - Unified Design Engine (structural_design_engine)
     """
-    def __init__(self, ctx: DesignContext):
+
+    def __init__(self, ctx: Any):
+        """
+        ctx is BridgeOutput (from DataBridge)
+        """
         self.ctx = ctx
 
+    # -------------------------------------------------------------------------
+    # PUBLIC API
+    # -------------------------------------------------------------------------
     def run_design(
         self,
-        section_payload: Dict[str, Any],
-        analysis_results: Dict[str, Any],
-        serviceability_summary: Dict[str, Any],
-    ) -> DesignResult:
+        section_payload: Dict,
+        analysis_results: Dict,
+        serviceability_summary: Dict
+    ) -> Dict:
+        """
+        Main entry point called by FastAPI.
+        """
 
-        # 1. Find governing ULS case
-        uls_case, m_ed = self._extract_governing_major_moment(analysis_results)
+        # 1. Governing load effect (robust FEM parsing)
+        governing_case, max_M = self._extract_governing_moment(analysis_results)
 
-        # 2. Route to design engine
-        if self.ctx.design_code == DesignCode.EC3:
-            uls = self._run_ec3(section_payload, m_ed=m_ed, governing_case=uls_case)
+        # 2. Build unified SectionProperties
+        section = self._build_section(section_payload)
 
-        elif self.ctx.design_code in (DesignCode.LRFD, DesignCode.ASD):
-            uls = self._run_aisc(section_payload, m_ed=m_ed, governing_case=uls_case)
+        # 3. Select design standard
+        standard = self._select_standard()
 
-        else:
-            raise ValueError(f"Unsupported design_code: {self.ctx.design_code}")
+        # 4. Prepare unified DesignInput
+        # L_cr calculation moved here to ensure visibility
+        span_mm = float(section_payload.get("span_mm", 6000.0))
+        l_cr_factor = float(section_payload.get("L_cr_factor", 1.0))
+        l_cr_val = span_mm * l_cr_factor
 
-        # 3. Normalize & return
-        meta = {
-            "design_code": self.ctx.design_code.value,
-            "section_type": self.ctx.section_type.value,
-            "governing_case": uls_case,
-            "stability_enabled": bool(self.ctx.options.get("stability_enabled", False)),
-            "note": uls.get("note", ""),
-        }
-        return DesignResult(uls=uls, sls=serviceability_summary, meta=meta)
-
-    # --- INTERNALS ---
-
-    def _extract_governing_major_moment(self, analysis_results: Dict[str, Any]) -> Tuple[str, float]:
-        summ = analysis_results.get("summary", {})
-        best_case = "N/A"
-        best_m = 0.0
-        for case_name, case_res in summ.items():
-            if "ULS" not in case_name: continue
-            m = float(case_res.get("M_max_major_kNm", 0.0))
-            if abs(m) >= abs(best_m):
-                best_m = m
-                best_case = case_name
-        return best_case, best_m
-
-    # -------------------------------------------------------------------------
-    # EUROCODE 3 ROUTING
-    # -------------------------------------------------------------------------
-    def _run_ec3(self, section_payload: Dict[str, Any], m_ed: float, governing_case: str) -> Dict[str, Any]:
-        # 1. Direct Type Match
-        if self.ctx.section_type == SectionType.COLD_FORMED:
-            return self._run_ec3_cold_formed(section_payload, m_ed, governing_case)
-
-        if self.ctx.section_type == SectionType.HOT_ROLLED:
-            return self._run_ec3_hot_rolled(section_payload, m_ed, governing_case)
-
-        # 2. Fallback Logic (Safety First)
-        # If type is unknown/mixed, check Family prefix
-        family = str(section_payload.get("family", "")).upper()
-        if any(x in family for x in ["C", "Z"]) and "IPE" not in family and "HEA" not in family:
-             # Likely Cold Formed
-             return self._run_ec3_cold_formed(section_payload, m_ed, governing_case)
-        elif any(x in family for x in ["IPE", "HEA", "HEB", "UB", "UC", "W"]):
-             # Likely Hot Rolled
-             return self._run_ec3_hot_rolled(section_payload, m_ed, governing_case)
-
-        # 3. Fail Safe
-        raise ValueError(
-            f"Ambiguous Section Type: '{self.ctx.section_type}' and Family: '{family}'. "
-            "Cannot determine safe design engine (EC3-1-1 vs EC3-1-3). Please check Database."
+        design_input = DesignInput(
+            section=section,
+            standard=standard,
+            loads={
+                "M_y": max_M,
+                "V_y": 0.0,
+                "delta": float(serviceability_summary.get("actual_deflection", 0.0))
+            },
+            geometry={
+                "L_span": span_mm,
+                "L_cr": l_cr_val
+            },
+            options={
+                "consider_ltb": True,
+                "consider_deflection": True
+            }
         )
 
-    def _run_ec3_cold_formed(self, payload: Dict[str, Any], m_ed: float, governing_case: str) -> Dict[str, Any]:
-        from purlin_design_cfs import CFS_Section, CFS_DesignChecker
-
-        cfs_section = CFS_Section(
-            name=payload.get("name", "Unknown"),
-            h_mm=float(payload["h_mm"]),
-            b_mm=float(payload["b_mm"]),
-            c_mm=float(payload.get("c_mm", 0.0)),
-            t_mm=float(payload["t_mm"]),
-            fy_mpa=float(payload["fy_mpa"])
+        # 5. Run unified engine
+        engine = DesignEngineFactory.create_engine(
+            section=section,
+            standard=standard
         )
-        checker = CFS_DesignChecker(cfs_section)
-        check = checker.check_capacity(float(m_ed))
+        designer = StructuralDesigner(engine)
+        result = designer.run_design(design_input)
+
+        # 6. Map result back to API contract (LOCKED)
+        # FIX: Passing L_cr explicitly to the mapper
+        uls = self._map_uls(result, governing_case, max_M, L_cr=l_cr_val)
 
         return {
-            "standard": "EN 1993-1-3",
-            "governing_case": governing_case,
-            "M_Ed": float(m_ed),
-            "Mc_Rd_kNm": float(check.get("Mc_Rd_kNm", 0.0)),
-            "Weff_y": float(check.get("Weff_y", 0.0)),
-            "rho": float(check.get("rho", 0.0)),
-            "section_class": int(check.get("Class", 4)),
-            "max_utilization": float(check.get("Utilization", 0.0)),
-            "status": str(check.get("Status", "N/A")),
-            "ltb": {"Active": False},
-            "note": "Effective properties calculated per EN 1993-1-3."
+            "uls": uls,
+            "sls": serviceability_summary,
+            "meta": result.metadata
         }
 
-    def _run_ec3_hot_rolled(self, section_payload: Dict[str, Any], m_ed: float, governing_case: str) -> Dict[str, Any]:
-        from purlin_design_ec3 import EC3SteelSection, EC3DesignChecker
+    # -------------------------------------------------------------------------
+    # INTERNAL HELPERS
+    # -------------------------------------------------------------------------
+    def _extract_governing_moment(self, analysis_results: Dict) -> Tuple[str, float]:
+        summary = analysis_results.get("summary", {})
+        max_m = 0.0
+        governing_case = "ULS_01"
 
-        stability_enabled = bool(self.ctx.options.get("stability_enabled", True))
+        for case_name, res in summary.items():
+            if not isinstance(res, dict):
+                continue
 
-        It = float(section_payload.get("It_mm4", 0.0) or 0.0)
-        if stability_enabled and It <= 0:
-             raise ValueError("Hot-Rolled Stability requires It (Torsion Constant). Cannot design safely.")
+            m = abs(float(res.get("M_max_major_kNm", 0.0)))
+            if m > max_m:
+                max_m = m
+                governing_case = case_name
 
-        hr_section = EC3SteelSection(
-            name=section_payload["name"],
-            fy_mpa=float(section_payload["fy_mpa"]),
+        return governing_case, max_m
+
+    def _build_section(self, section_payload: Dict) -> SectionProperties:
+        # Shape detection
+        fam = str(section_payload.get("family", "IPE")).upper()
+        if fam.startswith("C") or fam.startswith("Z"):
+            shape = SectionShape.C_CHANNEL
+            is_cold_formed = True
+        else:
+            shape = SectionShape.I_BEAM
+            is_cold_formed = False
+
+        # Material mapping
+        grade_map = {
+            "S235": MaterialGrade.S235,
+            "S275": MaterialGrade.S275,
+            "S355": MaterialGrade.S355,
+            "A36": MaterialGrade.A36,
+        }
+        mat_str = str(section_payload.get("material", "S235")).upper()
+        material = grade_map.get(mat_str, MaterialGrade.S235)
+
+        return SectionProperties(
+            name=section_payload.get("name", "Unknown"),
+            shape=shape,
+            is_cold_formed=is_cold_formed,
+            material=material,
             A_mm2=float(section_payload.get("A_mm2", 0.0)),
             Iy_mm4=float(section_payload.get("Iy_mm4", 0.0)),
             Iz_mm4=float(section_payload.get("Iz_mm4", 0.0)),
-            Wy_mm3=float(section_payload.get("Wy_mm3", 0.0)),
-            Wz_mm3=float(section_payload.get("Wz_mm3", 0.0)),
-            It_mm4=It,
-            Iw_mm6=float(section_payload.get("Iw_mm6", 0.0) or 0.0),
+            It_mm4=float(section_payload.get("It_mm4", 0.0)),
+            Iw_mm6=float(section_payload.get("Iw_mm6", 0.0)),
+            Wy_el_mm3=float(section_payload.get("Wy_mm3", 0.0)),
+            Wy_pl_mm3=float(section_payload.get("W_pl_y_mm3", 0.0)),
             h_mm=float(section_payload.get("h_mm", 0.0)),
             b_mm=float(section_payload.get("b_mm", 0.0)),
-            tf_mm=float(section_payload.get("tf_mm", 0.0))
+            tw_mm=float(section_payload.get("t_mm", 0.0)),
+            tf_mm=float(section_payload.get("tf_mm", section_payload.get("t_mm", 0.0))),
+            r_mm=float(section_payload.get("r_mm", 0.0)),
         )
 
-        checker = EC3DesignChecker(hr_section)
-        L_span = float(section_payload.get("span_mm", 6000.0))
+    def _select_standard(self) -> DesignStandard:
+        code = str(getattr(self.ctx, "meta", {}).get("design_code", "EC3")).upper()
+        if "LRFD" in code: return DesignStandard.AISC_LRFD
+        if "ASD" in code: return DesignStandard.AISC_ASD
+        return DesignStandard.EC3
 
-        if stability_enabled:
-            res = checker.check_stability_comprehensive(M_Ed_kNm=float(m_ed), L_span_mm=L_span, C1=1.13)
-            eng_note = f"LTB Active (Curve {res['LTB'].get('curve')}). Unbraced Length = Span ({L_span/1000:.1f}m)."
-
-            return {
-                "standard": "EN 1993-1-1",
-                "governing_case": governing_case,
-                "M_Ed": res["M_Ed_kNm"],
-                "Mc_Rd_kNm": res["Mc_Rd_kNm"],
-                "Mb_Rd_kNm": res["Mb_Rd_kNm"],
-                "max_utilization": res["Utilization"],
-                "status": res["Status"],
-                "ltb": res["LTB"],
-                "note": eng_note
-            }
-        else:
-            res = checker.check_bending_with_stability(float(m_ed), stability_enabled=False)
-            return {
-                "standard": "EN 1993-1-1 (Bending Only)",
-                "governing_case": governing_case,
-                "M_Ed": res["M_Ed_kNm"],
-                "Mc_Rd_kNm": res["Mc_Rd_kNm"],
-                "max_utilization": res["Utilization"],
-                "status": res["Status"],
-                "ltb": {"Active": False},
-                "note": "Stability Checks DISABLED"
-            }
-
-    # -------------------------------------------------------------------------
-    # AISC ROUTING (HARDENED)
-    # -------------------------------------------------------------------------
-    def _run_aisc(self, section_payload: Dict[str, Any], m_ed: float, governing_case: str) -> Dict[str, Any]:
-        from purlin_design_aisc import AISCSection, AISCDesignChecker
-        import math
-
-        method = "LRFD" if self.ctx.design_code == DesignCode.LRFD else "ASD"
-        stability_enabled = bool(self.ctx.options.get("stability_enabled", True))
-
-        # 1. Properties Guard (Safety First)
-        J_raw = float(section_payload.get("It_mm4", 0))
-        Cw_raw = float(section_payload.get("Iw_mm6", 0))
-
-        if stability_enabled:
-            # If LTB is active, we MUST have Torsion/Warping constants
-            if J_raw <= 0:
-                raise ValueError("AISC Stability Design requires Torsion Constant (J/It). Value is missing/zero.")
-            # Cw can be approximated by engine if missing, but J is critical.
-            J = J_raw
-            Cw = Cw_raw if Cw_raw > 0 else 1.0 # Allow engine to handle minimal Cw if needed, or enforce.
-        else:
-            # If braced, LTB not checked, so dummy values are acceptable fallback
-            J = J_raw if J_raw > 0 else 1.0
-            Cw = Cw_raw if Cw_raw > 0 else 1.0
-
-        # 2. Geometry Prep
-        A = float(section_payload.get("A_mm2", 0))
-        Iy = float(section_payload.get("Iy_mm4", 0))  # Major (Ix)
-        Iz = float(section_payload.get("Iz_mm4", 0))  # Minor (Iy)
-
-        ry = math.sqrt(Iz / A) if A > 0 else 10.0
-
-        h = float(section_payload.get("h_mm", 0))
-        t = float(section_payload.get("t_mm", 0))
-
-        # h0 Guard
-        h0 = h - t
-        if h0 <= 0: h0 = 1e-6 # Prevent DivisionByZero in Lr calculation
-
-        sec = AISCSection(
-            name=section_payload["name"],
-            fy_mpa=float(section_payload["fy_mpa"]),
-            E_mpa=210000.0,
-            G_mpa=80770.0,
-            Iy_mm4=Iy,
-            Iz_mm4=Iz,
-            Sx_mm3=float(section_payload.get("Wy_mm3", 0)),
-            Zx_mm3=float(section_payload.get("W_pl_y_mm3", 0)),
-            J_mm4=J,
-            Cw_mm6=Cw,
-            ry_mm=ry,
-            h0_mm=h0
+    def _map_uls(
+        self,
+        result,
+        governing_case: str,
+        M_Ed: float,
+        L_cr: float = 0.0  # FIX: Added L_cr parameter
+    ) -> Dict:
+        """
+        Converts unified DesignResult to API ULS format.
+        """
+        # Pick bending/flexure check robustly (AISC may label as 'Flexure', etc.)
+        bend_check = next(
+            (
+                c for c in result.checks
+                if any(k in str(getattr(c, "name", "")).lower() for k in ["bending", "flexure", "moment"])
+            ),
+            None
         )
 
-        checker = AISCDesignChecker(sec)
-
-        L_span = float(section_payload.get("span_mm", 6000.0))
-        L_b = L_span if stability_enabled else 0.0
-
-        # 3. Run Check
-        res = checker.check_flexure(
-            M_u_kNm=float(m_ed),
-            L_b_mm=L_b,
-            Cb=1.0,
-            method=method
-        )
-
-        # 4. Report Note Construction
-        if stability_enabled:
-            eng_note = (
-                f"AISC 360-16 ({method}) | {res['Zone']} | "
-                f"Lb={L_b/1000:.2f}m. Limits: Lp={res['L_p']/1000:.2f}m, Lr={res['L_r']/1000:.2f}m. "
-                f"[Mc_Rd=Mn(Nominal), Mb_Rd=Available(Design)]"
-            )
-        else:
-            eng_note = f"AISC 360-16 ({method}). Yielding check only (Assumed braced)."
+        # Fallback: if still None, pick the check with the largest numeric capacity
+        if bend_check is None and getattr(result, "checks", None):
+            best = None
+            best_cap = -1.0
+            for c in result.checks:
+                cap = getattr(c, "capacity", None)
+                try:
+                    cap_f = float(cap) if cap is not None else -1.0
+                except Exception:
+                    cap_f = -1.0
+                if cap_f > best_cap:
+                    best_cap = cap_f
+                    best = c
+            bend_check = best
+# Logic: If engine returns L_cr in stability dict, use it. 
+        # Otherwise use the fallback passed from inputs.
+        engine_lcr = result.stability.get("L_cr")
+        final_lcr = engine_lcr if engine_lcr else L_cr
 
         return {
-            "standard": f"AISC 360-16 ({method})",
+            "status": result.status.value,
+            "max_utilization": result.overall_utilization,
+            "M_Ed": M_Ed,
+            "Mb_Rd_kNm": (
+                bend_check.capacity / 1e6 if bend_check else 0.0
+            ),
             "governing_case": governing_case,
-            "M_Ed": res["M_u_kNm"],
-
-            # MAPPING CLARIFIED:
-            "Mc_Rd_kNm": res["M_n_kNm"],         # Nominal Strength (Mn) - Yield Limit
-            "Mb_Rd_kNm": res["M_available_kNm"], # Design Strength (phi*Mn or Mn/Omega) - Governing
-
-            "max_utilization": res["Utilization"],
-            "status": res["Status"],
             "ltb": {
-                "Active": stability_enabled,
-                "curve": method,
-                "chi_LT": 1.0,
-                "M_cr_kNm": 0,
-                "lambda_LT": 0,
-                "L_cr_mm": L_b,
-                "note": res["Zone"]
-            },
-            "note": eng_note
+                "chi_LT": result.stability.get("chi_LT"),
+                "M_cr_kNm": (
+                    result.stability.get("M_cr") / 1e6
+                    if result.stability.get("M_cr")
+                    else 0.0
+                ),
+                # FIX: Explicitly mapping L_cr to schema
+                "L_cr_mm": final_lcr
+            }
         }
-
-# ============================================================================
-# HELPER
-# ============================================================================
-def build_design_context(section_payload: Dict[str, Any], design_code: str = "EC3") -> DesignContext:
-    # 1. Validate Design Code
-    try:
-        d_code = DesignCode(design_code)
-    except ValueError:
-        raise ValueError(f"Invalid Design Code: '{design_code}'. Supported: {[e.value for e in DesignCode]}")
-
-    # 2. Validate/Resolve Section Type
-    sec_type_raw = str(section_payload.get("section_type", "HOT_ROLLED")).upper().strip()
-
-    # Simple normalization if slightly off
-    if "COLD" in sec_type_raw: sec_type_raw = SectionType.COLD_FORMED.value
-    elif "HOT" in sec_type_raw: sec_type_raw = SectionType.HOT_ROLLED.value
-
-    # Fallback/Guard
-    if sec_type_raw not in (SectionType.COLD_FORMED.value, SectionType.HOT_ROLLED.value):
-         sec_type_raw = SectionType.HOT_ROLLED.value
-
-    ctx = DesignContext(
-        design_code=d_code,
-        section_type=SectionType(sec_type_raw),
-        options={"stability_enabled": (sec_type_raw == SectionType.HOT_ROLLED.value)}
-    )
-    return ctx
